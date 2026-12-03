@@ -104,6 +104,19 @@ CREATE TABLE IF NOT EXISTS progress_log (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS progress_log_emp ON progress_log(employee_id);
+CREATE TABLE IF NOT EXISTS floor_plans (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  building TEXT NOT NULL,
+  floor TEXT NOT NULL,
+  doc TEXT NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 1,
+  bg_mime TEXT,
+  bg_data BLOB,
+  bg_rev INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS floor_plans_project ON floor_plans(project_id);
 `;
 
 export type Db = DatabaseSync;
@@ -117,6 +130,8 @@ export function openDb(file: string): Db {
 }
 
 export function tx<T>(db: Db, fn: () => T): T {
+  // 이미 트랜잭션 안이면 그 트랜잭션에 묶는다
+  if (db.isTransaction) return fn();
   db.exec('BEGIN IMMEDIATE');
   try {
     const out = fn();

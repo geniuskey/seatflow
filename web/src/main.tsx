@@ -47,7 +47,7 @@ function App() {
       navigate(`/staff/${proj[1]}`, true);
       return null;
     }
-    return <ProjectShell pid={Number(proj[1])} tab={proj[2] ?? 'roster'} sub={proj[3] ? Number(proj[3]) : null} onLogout={logout} />;
+    return <ProjectShell pid={Number(proj[1])} tab={proj[2] ?? 'layout'} sub={proj[3] ? Number(proj[3]) : null} onLogout={logout} />;
   }
   if (path === '/' || path === '/login') return <Projects role={role} onLogout={logout} />;
   return (

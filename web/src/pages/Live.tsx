@@ -61,6 +61,9 @@ export function LivePage() {
             현재 현황 엑셀
           </button>
         )}
+        <Link to={`/p/${pid}/layout?mode=live`} className="btn">
+          도면으로 보기
+        </Link>
         <Link to={`/staff/${pid}`} className="btn">
           현장 화면
         </Link>

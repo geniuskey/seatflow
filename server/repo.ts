@@ -16,6 +16,8 @@ import type {
   StagingArea,
   StagingPref,
 } from '../shared/types.ts';
+import { emptyDoc, type FloorPlan, type FloorPlanDoc } from '../shared/floorplan.ts';
+import { curSeatRaw, newSeatRaw, seatComplete, seatKey } from '../shared/seats.ts';
 import { tx, type Db } from './db.ts';
 
 type Row = Record<string, unknown>;
@@ -323,6 +325,90 @@ export class Repo {
       for (const x of seats) st.run(pid, s(x.building).trim(), s(x.floor).trim(), s(x.zone).trim(), s(x.number).trim());
       this.bumpRev(pid);
     });
+  }
+
+  /** 여러 직원을 한 번에 고친다(도면에서 끌어 놓기). 없는 직원은 건너뛴다 */
+  patchEmployees(pid: number, patches: { id: number; patch: Partial<EmployeeInput> }[]): number {
+    return tx(this.db, () => {
+      let n = 0;
+      const now = Date.now();
+      for (const { id, patch } of patches) {
+        const c = cleanEmployee(patch);
+        const cols = EMP_COLS.filter(([k]) => k in c && k !== 'rowNo');
+        if (!cols.length) continue;
+        n += Number(
+          this.db
+            .prepare(`UPDATE employees SET ${cols.map(([, col]) => `${col} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND project_id = ?`)
+            .run(...cols.map(([k]) => (c as Record<string, string | number | null>)[k]), now, id, pid).changes,
+        );
+      }
+      if (n) this.bumpRev(pid);
+      return n;
+    });
+  }
+
+  /** 도면에서 좌석 이름이 바뀌면 배치표의 좌석도 바꾼다 */
+  renameSeats(pid: number, renames: Map<string, Seat>): number {
+    if (!renames.size) return 0;
+    const patches: { id: number; patch: Partial<EmployeeInput> }[] = [];
+    for (const e of this.listEmployees(pid)) {
+      const patch: Partial<EmployeeInput> = {};
+      const cur = curSeatRaw(e);
+      const next = newSeatRaw(e);
+      const c = seatComplete(cur) ? renames.get(seatKey(cur)) : undefined;
+      const nx = seatComplete(next) ? renames.get(seatKey(next)) : undefined;
+      if (c) Object.assign(patch, { curBuilding: c.building, curFloor: c.floor, curZone: c.zone, curNumber: c.number });
+      if (nx) Object.assign(patch, { newBuilding: nx.building, newFloor: nx.floor, newZone: nx.zone, newNumber: nx.number });
+      if (c || nx) patches.push({ id: e.id, patch });
+    }
+    return patches.length ? this.patchEmployees(pid, patches) : 0;
+  }
+
+  // ---- floor plans
+  private toFloorPlan(r: Row): FloorPlan {
+    return {
+      id: n(r.id),
+      projectId: n(r.project_id),
+      building: s(r.building),
+      floor: s(r.floor),
+      doc: { ...emptyDoc(), ...(JSON.parse(s(r.doc)) as Partial<FloorPlanDoc>) },
+      rev: n(r.rev),
+      bgRev: r.bg_mime == null ? 0 : n(r.bg_rev),
+      bgMime: r.bg_mime == null ? null : s(r.bg_mime),
+      updatedAt: n(r.updated_at),
+    };
+  }
+  private static FP_COLS = 'id, project_id, building, floor, doc, rev, bg_mime, bg_rev, updated_at';
+  listFloorPlans(pid: number): FloorPlan[] {
+    return (this.db.prepare(`SELECT ${Repo.FP_COLS} FROM floor_plans WHERE project_id = ? ORDER BY id`).all(pid) as Row[]).map((r) => this.toFloorPlan(r));
+  }
+  getFloorPlan(id: number): FloorPlan | null {
+    const r = this.db.prepare(`SELECT ${Repo.FP_COLS} FROM floor_plans WHERE id = ?`).get(id) as Row | undefined;
+    return r ? this.toFloorPlan(r) : null;
+  }
+  createFloorPlan(pid: number, building: string, floor: string, doc: FloorPlanDoc, bg?: { mime: string; data: Uint8Array } | null): FloorPlan {
+    const r = this.db
+      .prepare('INSERT INTO floor_plans(project_id, building, floor, doc, bg_mime, bg_data, bg_rev, updated_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(pid, building, floor, JSON.stringify(doc), bg?.mime ?? null, bg?.data ?? null, bg ? 1 : 0, Date.now());
+    return this.getFloorPlan(Number(r.lastInsertRowid))!;
+  }
+  saveFloorPlan(id: number, building: string, floor: string, doc: FloorPlanDoc): FloorPlan {
+    this.db.prepare('UPDATE floor_plans SET building = ?, floor = ?, doc = ?, rev = rev + 1, updated_at = ? WHERE id = ?').run(building, floor, JSON.stringify(doc), Date.now(), id);
+    return this.getFloorPlan(id)!;
+  }
+  setFloorBackground(id: number, bg: { mime: string; data: Uint8Array } | null, doc: FloorPlanDoc): FloorPlan {
+    this.db
+      .prepare('UPDATE floor_plans SET bg_mime = ?, bg_data = ?, bg_rev = bg_rev + 1, doc = ?, rev = rev + 1, updated_at = ? WHERE id = ?')
+      .run(bg?.mime ?? null, bg?.data ?? null, JSON.stringify(doc), Date.now(), id);
+    return this.getFloorPlan(id)!;
+  }
+  getFloorBackground(id: number): { mime: string; data: Uint8Array } | null {
+    const r = this.db.prepare('SELECT bg_mime, bg_data FROM floor_plans WHERE id = ?').get(id) as Row | undefined;
+    if (!r || r.bg_mime == null || r.bg_data == null) return null;
+    return { mime: s(r.bg_mime), data: r.bg_data as Uint8Array };
+  }
+  deleteFloorPlan(id: number): void {
+    this.db.prepare('DELETE FROM floor_plans WHERE id = ?').run(id);
   }
 
   // ---- plans

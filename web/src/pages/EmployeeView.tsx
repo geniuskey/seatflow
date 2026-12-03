@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError, get } from '../api.ts';
 import { confirmDialog, Spinner, useEvents, useInterval, useServerNow, useToast } from '../lib.tsx';
+import { SeatMiniMaps, type MiniFloor } from '../floor/MiniMap.tsx';
 import { STATUS_LABEL } from '../../../shared/timeline.ts';
 import { locLabel, seatLabel } from '../../../shared/seats.ts';
 import { fmtDate, fmtRange, fmtTime } from '../../../shared/time.ts';
@@ -13,6 +14,7 @@ interface EmpData {
   kind: EmployeeKind | null;
   curSeat: Seat | null;
   newSeat: Seat | null;
+  floors: MiniFloor[];
   plan: { version: number; confirmedAt: number | null } | null;
   item: PlanItem | null;
   live: LiveEmployee | null;
@@ -255,6 +257,13 @@ export function EmployeeView({ token }: { token: string }) {
           </div>
         )}
 
+        <SeatMiniMaps
+          floors={d.floors ?? []}
+          cur={d.curSeat}
+          next={d.newSeat}
+          stay={d.kind === 'stay'}
+          bgUrl={(id, rev) => `/api/e/${token}/floorplans/${id}/background?v=${rev}`}
+        />
         <div className="small faint">
           {d.plan ? `확정 계획 v${d.plan.version}` : '확정 전'} · {fmtTime(d.now, tz)} 기준 · 바뀌면 자동으로 새로 고칩니다
         </div>

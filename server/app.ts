@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { computeLive, progressState } from '../shared/live.ts';
 import { assignSeq, checkPlan, diffPlans, generatePlan, planMetrics, PlanningError, type PlanningData } from '../shared/planning.ts';
-import { seatLabel } from '../shared/seats.ts';
+import { cleanDoc, DocError, floorId, generateDoc, planSeats, seatRenames, type FloorPlan, type FloorPlanDoc } from '../shared/floorplan.ts';
+import { curSeatRaw, newSeatRaw, norm, seatComplete, seatKey, seatLabel } from '../shared/seats.ts';
 import { buildSlots } from '../shared/slots.ts';
 import { slotUsage } from '../shared/timeline.ts';
 import { epochToLocal, fmtDate, isLocalDateTime, localToEpoch } from '../shared/time.ts';
@@ -21,10 +22,10 @@ import type {
 } from '../shared/types.ts';
 import { validateEmployees } from '../shared/validate.ts';
 import { Auth, ROLE_LABEL, type Role } from './auth.ts';
-import type { Db } from './db.ts';
+import { tx, type Db } from './db.ts';
 import { Hub } from './events.ts';
 import { employeesWorkbook, ExcelError, linksWorkbook, parseWorkbook, planWorkbook, templateWorkbook } from './excel.ts';
-import { HttpError, readBody, Router, sendFile, sendJson, serveStatic, type Ctx, type Need, XLSX } from './http.ts';
+import { HttpError, readBody, Router, SECURITY_HEADERS, sendFile, sendJson, serveStatic, type Ctx, type Need, XLSX } from './http.ts';
 import { DEFAULT_SETTINGS, EMPLOYEE_FIELDS, Repo } from './repo.ts';
 
 export interface AppOptions {
@@ -95,6 +96,16 @@ function cleanSettings(cur: ProjectSettings, patch: Record<string, unknown>): Pr
   return out;
 }
 
+/** 도면 배경으로 받는 이미지 종류 */
+function sniffImage(b: Buffer): string | null {
+  if (b.length > 8 && b[0] === 0x89 && b.toString('ascii', 1, 4) === 'PNG') return 'image/png';
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length > 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  const head = b.subarray(0, 4096).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (/^(<\?xml|<svg|<!--|<!DOCTYPE svg)/i.test(head) && /<svg[\s>]/i.test(head)) return 'image/svg+xml';
+  return null;
+}
+
 /** 설정만 바뀌고 계획 결과에 영향이 없는 변경인지 */
 function planningChanged(a: ProjectSettings, b: ProjectSettings): boolean {
   return a.timezone !== b.timezone || a.slotMinutes !== b.slotMinutes || JSON.stringify(a.windows) !== JSON.stringify(b.windows);
@@ -121,8 +132,18 @@ export function createApp(opts: AppOptions): App {
     resources: repo.listResources(p.id),
     emptySeats: repo.listEmptySeats(p.id),
   });
+  const planIndex = (pid: number) => {
+    const fps = repo.listFloorPlans(pid);
+    if (!fps.length) return undefined;
+    return { floors: new Set(fps.map((f) => floorId(f.building, f.floor))), keys: new Set(planSeats(fps).map(seatKey)) };
+  };
   const validation = (d: PlanningData) =>
-    validateEmployees(d.employees, { timezone: d.project.settings.timezone, windows: d.project.settings.windows, emptySeats: d.emptySeats });
+    validateEmployees(d.employees, {
+      timezone: d.project.settings.timezone,
+      windows: d.project.settings.windows,
+      emptySeats: d.emptySeats,
+      plan: planIndex(d.project.id),
+    });
   const planOf = (id: number, pid?: number): Plan => {
     const p = repo.getPlan(id);
     if (!p || (pid !== undefined && p.projectId !== pid)) throw new HttpError(404, '계획을 찾을 수 없습니다.');
@@ -355,6 +376,174 @@ export function createApp(opts: AppOptions): App {
     emit(p.id, 'data');
     return { count: seats.length };
   });
+
+  r.add('POST', '/api/projects/:pid/employees/batch', 'admin', async (c) => {
+    const p = project(int(c.params.pid));
+    const b = await c.json<{ patches?: { id?: unknown; patch?: Record<string, unknown> }[] }>();
+    if (!Array.isArray(b.patches)) throw new HttpError(400, '바꿀 내용이 없습니다.');
+    if (b.patches.length > 5000) throw new HttpError(400, '한 번에 5,000명까지 바꿀 수 있습니다.');
+    const patches = b.patches.map((x) => ({ id: int(String(x?.id), '직원 번호'), patch: employeePatch(x?.patch ?? {}) }));
+    const updated = repo.patchEmployees(p.id, patches);
+    emit(p.id, 'data');
+    return { updated };
+  });
+
+  // ---- 도면(층별 배치도)
+  const floorPlanOf = (id: number): FloorPlan => {
+    const fp = repo.getFloorPlan(id);
+    if (!fp) throw new HttpError(404, '도면을 찾을 수 없습니다.');
+    return fp;
+  };
+  const floorName = (b: { building?: unknown; floor?: unknown }) => {
+    const building = norm(str(b.building, 50));
+    const floor = norm(str(b.floor, 20));
+    if (!building || !floor) throw new HttpError(400, '건물과 층을 입력하세요.');
+    return { building, floor };
+  };
+  const assertFloorFree = (pid: number, building: string, floor: string, exceptId?: number) => {
+    const id = floorId(building, floor);
+    const dup = repo.listFloorPlans(pid).find((f) => f.id !== exceptId && floorId(f.building, f.floor) === id);
+    if (dup) throw new HttpError(409, `${dup.building} ${dup.floor}층 도면이 이미 있습니다.`);
+  };
+  const docOf = (raw: unknown): FloorPlanDoc => {
+    try {
+      return cleanDoc(raw);
+    } catch (e) {
+      if (e instanceof DocError) throw new HttpError(400, e.message);
+      throw e;
+    }
+  };
+  r.add('GET', '/api/projects/:pid/floorplans', 'staff', (c) => {
+    const p = project(int(c.params.pid));
+    return { floorplans: repo.listFloorPlans(p.id) };
+  });
+  r.add('POST', '/api/projects/:pid/floorplans', 'admin', async (c) => {
+    const p = project(int(c.params.pid));
+    const b = await c.json<{ building?: string; floor?: string; doc?: unknown; copyFrom?: number }>();
+    const { building, floor } = floorName(b);
+    assertFloorFree(p.id, building, floor);
+    let doc = b.doc === undefined ? undefined : docOf(b.doc);
+    let bg: { mime: string; data: Uint8Array } | null = null;
+    if (b.copyFrom) {
+      const src = floorPlanOf(int(String(b.copyFrom)));
+      if (src.projectId !== p.id) throw new HttpError(404, '도면을 찾을 수 없습니다.');
+      doc = src.doc;
+      bg = repo.getFloorBackground(src.id);
+    }
+    const fp = repo.createFloorPlan(p.id, building, floor, doc ?? docOf({}), bg);
+    emit(p.id, 'layout');
+    return { floorplan: fp };
+  });
+  r.add('POST', '/api/projects/:pid/floorplans/generate', 'admin', (c) => {
+    const p = project(int(c.params.pid));
+    const d = data(p);
+    const have = new Set(repo.listFloorPlans(p.id).map((f) => floorId(f.building, f.floor)));
+    const byFloor = new Map<string, Seat[]>();
+    const add = (s: Seat) => {
+      if (!seatComplete(s)) return;
+      const k = floorId(s.building, s.floor);
+      if (have.has(k)) return;
+      byFloor.set(k, [...(byFloor.get(k) ?? []), s]);
+    };
+    for (const e of d.employees) {
+      add(curSeatRaw(e));
+      add(newSeatRaw(e));
+    }
+    for (const s of d.emptySeats) add({ building: norm(s.building), floor: norm(s.floor), zone: norm(s.zone), number: norm(s.number) });
+    if (!byFloor.size) throw new HttpError(400, have.size ? '배치표의 모든 층에 이미 도면이 있습니다.' : '배치표에 좌석이 없습니다. 배치표를 먼저 올리거나 빈 도면을 만드세요.');
+    const created = tx(opts.db, () =>
+      [...byFloor.values()].map((seats) => repo.createFloorPlan(p.id, seats[0].building, seats[0].floor, generateDoc(seats))),
+    );
+    emit(p.id, 'layout');
+    emit(p.id, 'data');
+    return { created: created.length, floorplans: repo.listFloorPlans(p.id) };
+  });
+  r.add('POST', '/api/projects/:pid/floorplans/import', 'admin', async (c) => {
+    const p = project(int(c.params.pid));
+    const b = await c.json<{ fromProjectId?: number }>();
+    const src = project(int(String(b.fromProjectId), '프로젝트 번호'));
+    if (src.id === p.id) throw new HttpError(400, '다른 프로젝트를 고르세요.');
+    const have = new Set(repo.listFloorPlans(p.id).map((f) => floorId(f.building, f.floor)));
+    let created = 0;
+    let skipped = 0;
+    tx(opts.db, () => {
+      for (const f of repo.listFloorPlans(src.id)) {
+        if (have.has(floorId(f.building, f.floor))) {
+          skipped++;
+          continue;
+        }
+        repo.createFloorPlan(p.id, f.building, f.floor, f.doc, repo.getFloorBackground(f.id));
+        created++;
+      }
+    });
+    emit(p.id, 'layout');
+    emit(p.id, 'data');
+    return { created, skipped, floorplans: repo.listFloorPlans(p.id) };
+  });
+  r.add('PUT', '/api/floorplans/:id', 'admin', async (c) => {
+    const fp = floorPlanOf(int(c.params.id));
+    const p = project(fp.projectId);
+    const b = await c.json<{ building?: string; floor?: string; doc?: unknown; baseRev?: number }>();
+    if (Number(b.baseRev) !== fp.rev)
+      throw new HttpError(409, '그 사이 다른 곳에서 이 도면이 바뀌었습니다. 다시 불러온 뒤 고치세요.', { code: 'STALE_LAYOUT', rev: fp.rev });
+    const { building, floor } = floorName({ building: b.building ?? fp.building, floor: b.floor ?? fp.floor });
+    assertFloorFree(p.id, building, floor, fp.id);
+    const doc = docOf(b.doc);
+    // 배경 이미지는 따로 올리므로, 이미지가 없는데 배경 위치만 오면 버린다
+    if (!fp.bgMime) doc.background = null;
+    const renames = seatRenames(fp, { building, floor, doc });
+    const out = tx(opts.db, () => ({ floorplan: repo.saveFloorPlan(fp.id, building, floor, doc), renamed: repo.renameSeats(p.id, renames) }));
+    emit(p.id, 'layout');
+    emit(p.id, 'data');
+    return out;
+  });
+  r.add('DELETE', '/api/floorplans/:id', 'admin', (c) => {
+    const fp = floorPlanOf(int(c.params.id));
+    repo.deleteFloorPlan(fp.id);
+    emit(fp.projectId, 'layout');
+    emit(fp.projectId, 'data');
+    return { ok: true };
+  });
+  r.add('PUT', '/api/floorplans/:id/background', 'admin', async (c) => {
+    const fp = floorPlanOf(int(c.params.id));
+    const buf = await c.raw(20 * 1024 * 1024);
+    const mime = sniffImage(buf);
+    if (!mime) throw new HttpError(400, 'PNG, JPG, WebP, SVG 이미지만 올릴 수 있습니다. PDF·CAD 도면은 이미지로 내보내 올리세요.');
+    const nw = Number(c.url.searchParams.get('w'));
+    const nh = Number(c.url.searchParams.get('h'));
+    const ratio = nw > 0 && nh > 0 ? nh / nw : null;
+    const doc = { ...fp.doc };
+    const cur = doc.background;
+    const w = cur?.w ?? doc.width;
+    const h = ratio ? Math.round(w * ratio) : (cur?.h ?? doc.height);
+    doc.background = { x: cur?.x ?? 0, y: cur?.y ?? 0, w, h, opacity: cur?.opacity ?? 0.5 };
+    doc.height = Math.max(doc.height, doc.background.y + h);
+    const out = repo.setFloorBackground(fp.id, { mime, data: buf }, doc);
+    emit(fp.projectId, 'layout');
+    return { floorplan: out };
+  });
+  r.add('DELETE', '/api/floorplans/:id/background', 'admin', (c) => {
+    const fp = floorPlanOf(int(c.params.id));
+    const out = repo.setFloorBackground(fp.id, null, { ...fp.doc, background: null });
+    emit(fp.projectId, 'layout');
+    return { floorplan: out };
+  });
+  const sendBackground = (c: Ctx, id: number) => {
+    const bg = repo.getFloorBackground(id);
+    if (!bg) throw new HttpError(404, '배경 도면이 없습니다.');
+    const headers: Record<string, string | number> = {
+      ...SECURITY_HEADERS,
+      'Content-Type': bg.mime,
+      'Content-Length': bg.data.length,
+      'Cache-Control': 'private, max-age=86400',
+    };
+    // SVG 안의 스크립트가 이 사이트 권한으로 돌지 않게
+    if (bg.mime === 'image/svg+xml') headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+    c.res.writeHead(200, headers);
+    c.res.end(bg.data);
+    return undefined;
+  };
+  r.add('GET', '/api/floorplans/:id/background', 'staff', (c) => sendBackground(c, int(c.params.id)));
 
   // ---- 조건: 임시 적치 공간, 공유 자원
   r.add('GET', '/api/projects/:pid/conditions', 'staff', (c) => {
@@ -640,6 +829,11 @@ export function createApp(opts: AppOptions): App {
     if (!x || token.length < 16) throw new HttpError(404, '안내 링크가 올바르지 않습니다. 운영자에게 문의하세요.');
     return { ...x, project: project(x.projectId) };
   };
+  /** 직원의 지금 자리·새 자리가 있는 층 도면 */
+  const employeeFloors = (pid: number, seats: (Seat | null | undefined)[]) => {
+    const ids = new Set(seats.filter((x): x is Seat => !!x).map((x) => floorId(x.building, x.floor)));
+    return repo.listFloorPlans(pid).filter((f) => ids.has(floorId(f.building, f.floor)));
+  };
   r.add('GET', '/api/e/:token', 'public', (c) => {
     const { employee: e, project: p } = byToken(c.params.token);
     const active = repo.getPlanByStatus(p.id, 'active');
@@ -650,13 +844,16 @@ export function createApp(opts: AppOptions): App {
     const v = validation(data(p));
     const prep = v.prepared.find((x) => x.emp.id === e.id);
     const prog = repo.getProgress(p.id).get(e.id);
+    const curSeat = item?.from ?? prep?.cur ?? null;
+    const newSeat = item?.to ?? prep?.next ?? null;
     return {
       project: { name: p.name, timezone: p.settings.timezone, rehearsal: p.settings.rehearsal, slotMinutes: p.settings.slotMinutes },
       now: nowOf(p),
       employee: { name: e.name, empNo: e.empNo, dept: e.dept },
       kind: prep?.kind ?? null,
-      curSeat: item?.from ?? prep?.cur ?? null,
-      newSeat: item?.to ?? prep?.next ?? null,
+      curSeat,
+      newSeat,
+      floors: employeeFloors(p.id, [curSeat, newSeat]).map((f) => ({ id: f.id, building: f.building, floor: f.floor, doc: f.doc, bgRev: f.bgRev, hasBg: !!f.bgMime })),
       plan: active ? { version: active.version, confirmedAt: active.confirmedAt } : null,
       item,
       live,
@@ -664,6 +861,15 @@ export function createApp(opts: AppOptions): App {
       progress: { vacatedAt: prog?.vacatedAt ?? null, movedInAt: prog?.movedInAt ?? null },
       seatText: { cur: seatLabel(item?.from ?? prep?.cur), next: seatLabel(item?.to ?? prep?.next) },
     };
+  });
+  r.add('GET', '/api/e/:token/floorplans/:id/background', 'public', (c) => {
+    const { employee: e, project: p } = byToken(c.params.token);
+    const id = int(c.params.id);
+    const v = validation(data(p)).prepared.find((x) => x.emp.id === e.id);
+    const it = repo.getPlanByStatus(p.id, 'active')?.items.find((i) => i.employeeId === e.id);
+    // 자기 자리가 있는 층의 도면만
+    if (!employeeFloors(p.id, [it?.from ?? v?.cur, it?.to ?? v?.next]).some((f) => f.id === id)) throw new HttpError(404, '도면을 찾을 수 없습니다.');
+    return sendBackground(c, id);
   });
   r.add('POST', '/api/e/:token/progress', 'public', async (c) => {
     const { employee: e, project: p } = byToken(c.params.token);

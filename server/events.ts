@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { SECURITY_HEADERS } from './http.ts';
 
-export type EventType = 'data' | 'plan' | 'progress' | 'clock';
+export type EventType = 'data' | 'plan' | 'progress' | 'clock' | 'layout';
 
 /** 프로젝트별 서버 전송 이벤트(SSE). 화면은 이벤트를 받으면 필요한 데이터를 다시 불러온다. */
 export class Hub {

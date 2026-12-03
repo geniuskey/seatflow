@@ -11,6 +11,7 @@ import {
   seatLabel,
   seatMissingFields,
 } from './seats.ts';
+import { floorId } from './floorplan.ts';
 import { overlaps, parseIntervals, windowsToIntervals } from './time.ts';
 import type { Employee, EmployeeKind, Interval, Issue, IssueCode, Seat, Severity, TimeWindow } from './types.ts';
 
@@ -29,6 +30,8 @@ export interface ValidationContext {
   timezone: string;
   windows: TimeWindow[];
   emptySeats: Seat[];
+  /** 도면이 있는 층(floorId)과 도면 좌석(seatKey). 있으면 도면에 없는 좌석을 알려 준다 */
+  plan?: { floors: Set<string>; keys: Set<string> };
 }
 
 export interface ValidationResult {
@@ -229,7 +232,22 @@ export function validateEmployees(employees: Employee[], ctx: ValidationContext)
       );
   }
 
-  // 빈 좌석 목록과의 대조
+  // 도면과의 대조: 도면이 있는 층의 좌석은 도면에 있어야 한다
+  const plan = ctx.plan;
+  const onPlannedFloor = (s: Seat | null) => !!plan && !!s && plan.floors.has(floorId(s.building, s.floor));
+  if (plan) {
+    for (const p of prepared) {
+      const sides: [Seat | null, string | null, string, string][] = [
+        [p.cur, p.curKey, 'cur', '현재'],
+        [p.kind === 'stay' ? null : p.next, p.newKey, 'new', '새'],
+      ];
+      for (const [seat, key, field, label] of sides)
+        if (seat && key && onPlannedFloor(seat) && !plan.keys.has(key))
+          issues.push(issue('warning', 'SEAT_NOT_ON_PLAN', `${who(p.emp)}의 ${label} 좌석 ${seatLabel(seat)}이(가) 도면에 없습니다.`, [p.emp], field));
+    }
+  }
+
+  // 빈 좌석 목록과의 대조 (도면이 있는 층은 도면으로 대조)
   if (ctx.emptySeats.length) {
     const emptyKeys = new Map(ctx.emptySeats.filter(seatComplete).map((s) => [seatKey(s), s]));
     for (const p of prepared) {
@@ -240,6 +258,7 @@ export function validateEmployees(employees: Employee[], ctx: ValidationContext)
     }
     const curKeys = new Set(prepared.filter((p) => p.curKey).map((p) => p.curKey!));
     for (const p of movers) {
+      if (onPlannedFloor(p.next)) continue;
       if (!curKeys.has(p.newKey!) && !emptyKeys.has(p.newKey!))
         issues.push(
           issue(

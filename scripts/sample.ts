@@ -15,7 +15,9 @@ import { openDb } from '../server/db.ts';
 import { employeesWorkbook } from '../server/excel.ts';
 import { Repo } from '../server/repo.ts';
 import { sampleAreas, sampleEmployees, sampleResources } from './sampleData.ts';
-import type { Employee } from '../shared/types.ts';
+import { floorId, generateDoc } from '../shared/floorplan.ts';
+import { curSeatRaw, newSeatRaw, seatComplete } from '../shared/seats.ts';
+import type { Employee, Seat } from '../shared/types.ts';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const args = process.argv.slice(2);
@@ -37,8 +39,13 @@ if (pi >= 0) {
   repo.importEmployees(p.id, rows, 'replace');
   for (const a of sampleAreas()) repo.saveArea(p.id, a);
   for (const r of sampleResources(day)) repo.saveResource(p.id, r);
+  // 층별 도면 초안
+  const byFloor = new Map<string, Seat[]>();
+  for (const e of repo.listEmployees(p.id))
+    for (const s of [curSeatRaw(e), newSeatRaw(e)]) if (seatComplete(s)) byFloor.set(floorId(s.building, s.floor), [...(byFloor.get(floorId(s.building, s.floor)) ?? []), s]);
+  for (const seats of byFloor.values()) repo.createFloorPlan(p.id, seats[0].building, seats[0].floor, generateDoc(seats));
   db.close();
-  console.log(`프로젝트 #${p.id} "${p.name}"를 만들었습니다 (${dataDir}).`);
+  console.log(`프로젝트 #${p.id} "${p.name}"를 만들었습니다 (층 도면 ${byFloor.size}개, ${dataDir}).`);
 } else {
   const out = resolve(args.find((a) => a.endsWith('.xlsx')) ?? `sample-배치표-${n}명.xlsx`);
   const emps = rows.map((r, i) => ({ ...r, id: i + 1, token: '' }) as Employee);

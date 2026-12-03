@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
 import { Link, useApi, useEvents } from '../lib.tsx';
 import { Conditions } from './Conditions.tsx';
+import { LayoutPage } from './Layout.tsx';
 import { LivePage } from './Live.tsx';
 import { PlanPage } from './Plan.tsx';
 import { TopBar } from './Projects.tsx';
@@ -18,6 +19,7 @@ const Ctx = createContext<ProjectCtx | null>(null);
 export const useProject = () => useContext(Ctx)!;
 
 const TABS: [string, string][] = [
+  ['layout', '배치도'],
   ['roster', '배치표'],
   ['seats', '좌석'],
   ['conditions', '조건'],
@@ -69,6 +71,7 @@ export function ProjectShell({ pid, tab, sub, onLogout }: { pid: number; tab: st
           ))}
         </nav>
       </TopBar>
+      {tab === 'layout' && <LayoutPage />}
       {tab === 'roster' && <Roster />}
       {tab === 'seats' && <Seats />}
       {tab === 'conditions' && <Conditions />}
